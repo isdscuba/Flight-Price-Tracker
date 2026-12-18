@@ -84,11 +84,17 @@ function recentPrices(flightId, limit = 20) {
     .all(flightId, limit).map(r => r.price);
 }
 
+/** Lowest recorded price since an ISO timestamp (null if no rows). */
+function minPriceSince(flightId, sinceIso) {
+  const r = db.prepare('SELECT MIN(price) AS m, COUNT(*) AS n FROM history WHERE flight_id = ? AND checked_at >= ?').get(flightId, sinceIso);
+  return r && r.n >= 3 ? r.m : null;
+}
+
 const getMeta = key => db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? null;
 const setMeta = (key, value) =>
   db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
 
 module.exports = {
   db, listFlights, getFlight, insertFlight, updateFlight, deleteFlight,
-  addHistory, getHistory, recentPrices, getMeta, setMeta
+  addHistory, getHistory, recentPrices, minPriceSince, getMeta, setMeta
 };

@@ -306,24 +306,55 @@ async function sendTelegram(chatId, text, photo = null) {
 
 const usd = v => '$' + Math.round(v).toLocaleString('en-US');
 
+const DAY_MS = 86400000;
+const ALERT_COOLDOWN_MS = 24 * 3600000; // after an alert, stay quiet this long...
+const ALERT_REARM_PCT = 2;              // ...unless the price is this much lower than the one we alerted on
+
+/** Context for the alert rule; call BEFORE the current check is added to history. */
+function alertContext(flight) {
+  return {
+    baseline: store.minPriceSince(flight.id, new Date(Date.now() - 7 * DAY_MS).toISOString()), // 7-day low
+    bestEver: flight.bestPrice > 0 ? flight.bestPrice : null,
+    recentLow: store.minPriceSince(flight.id, new Date(Date.now() - 3 * DAY_MS).toISOString()) // 3-day low
+  };
+}
+
 /**
- * Alert rule: a drop of at least the flight's threshold (default 5%) below the LOWEST price on
- * record (the previous best across all sources), on either Google or Kiwi (or both).
- * Both sources are always shown in the alert; only a real drop triggers it.
+ * Alert rules (per source: Google, Kiwi), with threshold T = flight.alertPercentage (default 5%):
+ *  A) real drop: price is >= T% below the lowest price of the last 7 days (a bounce back to a price
+ *     we already saw this week is NOT a drop; this is what filters the daily up/down flapping)
+ *  B) near best: price is within T% of the best ever AND hasn't been within that zone in the last
+ *     3 days (so hovering near the best, or a one-day spike and back, doesn't re-alert); a price
+ *     below the best ever always qualifies
+ * Then a cooldown: after an alert, stay quiet for 24h unless the price is >= 2% below the alerted one.
  */
-function detectChanges(flight, r) {
+function detectChanges(flight, r, ctx = alertContext(flight), now = Date.now()) {
   const sources = [
     { key: 'google', label: 'Google Flights', icon: '✈️', cur: r.googlePrice, top: r.topFlight },
     { key: 'kiwi', label: 'Kiwi.com', icon: '🛫', cur: r.kiwiPrice, top: r.kiwiTopFlight }
   ];
-  const lowest = flight.lastPrice > 0 ? flight.lastPrice : null;
-  const threshold = flight.alertPercentage ?? 5;
+  const T = flight.alertPercentage ?? 5;
+  const { baseline, bestEver, recentLow } = ctx;
+  const ref = bestEver ?? baseline;
+  const recentlyNear = bestEver != null && recentLow != null && recentLow <= bestEver * (1 + T / 100);
+
+  const la = flight.lastAlert;
+  const cooling = la && now - new Date(la.at).getTime() < ALERT_COOLDOWN_MS;
+
   for (const x of sources) {
-    x.lowest = lowest;
+    x.lowest = ref;
     x.triggers = [];
-    if (x.cur == null || lowest == null) continue;
-    x.dropPct = ((lowest - x.cur) / lowest) * 100;
-    if (x.dropPct >= threshold) x.triggers.push(`dropped ${x.dropPct.toFixed(1)}% below the lowest (${usd(lowest)} → ${usd(x.cur)})`);
+    if (x.cur == null || ref == null) continue;
+    x.dropPct = ((ref - x.cur) / ref) * 100;
+    if (cooling && x.cur > la.price * (1 - ALERT_REARM_PCT / 100)) continue;
+    if (baseline != null && x.cur <= baseline * (1 - T / 100)) {
+      x.triggers.push(`dropped ${(((baseline - x.cur) / baseline) * 100).toFixed(1)}% below the 7-day low (${usd(baseline)} → ${usd(x.cur)})`);
+    }
+    if (bestEver != null && x.cur <= bestEver * (1 + T / 100) && (!recentlyNear || x.cur < bestEver)) {
+      x.triggers.push(x.cur < bestEver
+        ? `new best price ever (${usd(x.cur)}, was ${usd(bestEver)})`
+        : `back within ${T}% of the best ever (${usd(x.cur)} vs ${usd(bestEver)})`);
+    }
   }
   return sources;
 }
@@ -437,6 +468,7 @@ async function checkAllFlights() {
         if (!best) { console.warn(`Skipping flight ${flight.id}: no price data from any source`); continue; }
         const { price: primaryPrice, source: primaryPriceSource } = best;
 
+        const alertCtx = alertContext(flight);
         store.addHistory(flight.id, { price: primaryPrice, ...r });
         const trendScore = computePriceTrend(flight.id);
 
@@ -445,16 +477,18 @@ async function checkAllFlights() {
         const newBestPriceSource = (prevBest === null || primaryPrice < prevBest)
           ? primaryPriceSource : (flight.bestPriceSource ?? primaryPriceSource);
 
-        // Alert when Google or Kiwi (or both) comes in >= threshold below the lowest price on record
-        const changes = detectChanges(flight, r);
+        // Alert on a real drop below the 7-day low, or on returning to within threshold of the best ever (see detectChanges)
+        const changes = detectChanges(flight, r, alertCtx);
+        let lastAlert = flight.lastAlert ?? null;
         if (changes.some(x => x.triggers.length)) {
           await sendAlert(flight, r, changes);
+          lastAlert = { at: new Date().toISOString(), price: Math.min(...changes.filter(x => x.triggers.length).map(x => x.cur)) };
         } else {
           console.log(`No alert for ${flight.id} (google: ${r.googlePrice ?? 'n/a'}, kiwi: ${r.kiwiPrice ?? 'n/a'}, trend: ${trendScore.toFixed(2)})`);
         }
 
         store.updateFlight(flight.id, flightUpdateFields(r, best, {
-          bestPrice: newBestPrice, bestPriceSource: newBestPriceSource
+          bestPrice: newBestPrice, bestPriceSource: newBestPriceSource, lastAlert
         }, flight));
 
         await sleep(8000 + Math.floor(Math.random() * 7000)); // extra spacing between flights (on top of the global gate)
